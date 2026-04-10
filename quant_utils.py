@@ -31,12 +31,26 @@ def _device_map_has_cuda(model):
     return False
 
 
-def get_no_split_module_classes(net):
-    """Return decoder-layer classes that must not be split across devices."""
-    net_name = (net or "").lower()
+def get_no_split_module_classes(model):
+    """Return decoder-layer classes that must not be split across devices.
+
+    Accepts either a model object or a model-name string.  When a live
+    ``nn.Module`` is passed the function inspects the HuggingFace
+    ``_no_split_modules`` attribute first, then falls back to scanning
+    for common MoE decoder-layer class names.
+    """
+    # When a live model is passed, prefer the authoritative HF attribute.
+    if hasattr(model, "_no_split_modules") and model._no_split_modules:
+        return list(model._no_split_modules)
+
+    # Fallback: scan by module class name when we only have a string.
+    net_name = (model if isinstance(model, str) else "").lower()
+    names = []
     if "qwen3" in net_name and "moe" in net_name:
-        return ["Qwen3MoeDecoderLayer"]
-    return []
+        names.append("Qwen3MoeDecoderLayer")
+    if "qwen2" in net_name and "moe" in net_name:
+        names.append("Qwen2MoeDecoderLayer")
+    return names
 
 
 def get_max_memory_map(usage_ratio=0.95):
@@ -74,15 +88,20 @@ def dispatch_model_for_eval(model, gpu_ids=None, no_split_module_classes=None, d
     torch.cuda.empty_cache()
 
     if no_split_module_classes is None:
-        model_name = getattr(getattr(model, "config", None), "_name_or_path", "")
-        no_split_module_classes = get_no_split_module_classes(model_name)
+        no_split_module_classes = get_no_split_module_classes(model)
+        # If HF attribute was empty, try name-based fallback.
+        if not no_split_module_classes:
+            model_name = getattr(getattr(model, "config", None), "_name_or_path", "")
+            no_split_module_classes = get_no_split_module_classes(model_name)
 
-    # Auto-add Qwen3 MoE decoder layer if present to avoid accidental split.
-    if "Qwen3MoeDecoderLayer" not in no_split_module_classes:
-        for module in model.modules():
-            if module.__class__.__name__ == "Qwen3MoeDecoderLayer":
-                no_split_module_classes = [*no_split_module_classes, "Qwen3MoeDecoderLayer"]
-                break
+    # Auto-add any MoE decoder-layer class found in the module tree to
+    # avoid accidental tensor splits across devices.
+    existing = set(no_split_module_classes)
+    for module in model.modules():
+        cls_name = module.__class__.__name__
+        if cls_name not in existing and cls_name.endswith("DecoderLayer"):
+            no_split_module_classes = [*no_split_module_classes, cls_name]
+            existing.add(cls_name)
 
     inferred_dtype = dtype if dtype is not None else next(model.parameters()).dtype
     selected_memory = get_max_memory_map(0.95)

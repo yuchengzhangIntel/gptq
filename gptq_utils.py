@@ -457,6 +457,14 @@ def gptq_fwrd(model, dataloader, dev, args, logger=None):
         quantized_names = set()
         skipped_names = set()
 
+        # Gate layers are intentionally excluded from quantization groups;
+        # record them as skipped up-front so they don't appear as
+        # "unprocessed" in the coverage report.
+        for name in discovered_linear_names:
+            if is_gate_layer(name):
+                logger.info(f'  {name}: skipped (routing gate)')
+                skipped_names.add(name)
+
         # Dynamically build the sequential execution order (dense or MoE)
         sequential = build_sequential_for_layer(layer)
 
